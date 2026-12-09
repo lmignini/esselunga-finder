@@ -22,4 +22,6 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/esselunga-finder:latest
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/esselunga-finder:latest
+            ghcr.io/${{ github.repository_owner }}/esselunga-finder:${{ github.sha }}
