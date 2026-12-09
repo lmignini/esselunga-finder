@@ -246,7 +246,8 @@ def run_background_job(job_id: str, cookie: str, low: float, high: float, only_d
                     if len(errors) < 3:
                         errors.append(str(e))
 
-                job["step"] = f"Step 1/2: Categories {done_menus}/{total_menus} ({len(work_batches)} shelves)"
+                err_note = f" • Err: {errors[0][:40]}" if errors else ""
+                job["step"] = f"Step 1/2: Categories {done_menus}/{total_menus} ({len(work_batches)} shelves){err_note}"
                 job["percent"] = int(5 + (done_menus / total_menus) * 20)
 
         products_by_code: dict[str, dict] = {}
