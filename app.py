@@ -48,7 +48,6 @@ def make_headers(cookie: str) -> dict:
     }
 
 def find_product_set_ids(node) -> list[int]:
-    """Extracts productSetId values from menuItemProductSets[].pk.productSetId."""
     ids = []
     if isinstance(node, dict):
         if isinstance(node.get("menuItemProductSets"), list):
@@ -68,52 +67,44 @@ def find_product_set_ids(node) -> list[int]:
     return list(dict.fromkeys(ids))
 
 def request_with_backoff(session: requests.Session, method: str, url: str, **kwargs) -> Optional[requests.Response]:
-    """Retries on HTTP 429; returns None on 404 so non-menu pages are skipped cleanly."""
-    for attempt in range(3):
+    for attempt in range(4):
         resp = session.request(method, url, **kwargs)
         if resp.status_code == 404:
             return None
         if resp.status_code != 429:
             resp.raise_for_status()
             return resp
-        retry_after = int(resp.headers.get("Retry-After", 3 * (attempt + 1)))
+        retry_after = int(resp.headers.get("Retry-After", 2 * (attempt + 1)))
         time.sleep(min(retry_after, 10))
     resp.raise_for_status()
     return resp
 
-def fetch_category(session: requests.Session, headers: dict, menu_id: str) -> list[dict]:
-    req_headers = {
-        **headers,
-        "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}",
-    }
-
+def resolve_menu_product_sets(session: requests.Session, headers: dict, menu_id: str) -> tuple[str, list[int]]:
     if menu_id in MENU_PRODUCTSET_CACHE:
-        product_set_ids = MENU_PRODUCTSET_CACHE[menu_id]
-    else:
-        time.sleep(0.35)
-        menu_url = f"https://spesaonline.esselunga.it/commerce/resources/menu/{menu_id}"
-        r_menu = request_with_backoff(session, "GET", menu_url, headers=req_headers, timeout=15)
-        if r_menu is None:
-            MENU_PRODUCTSET_CACHE[menu_id] = []
-            return []
-        product_set_ids = find_product_set_ids(r_menu.json())
-        MENU_PRODUCTSET_CACHE[menu_id] = product_set_ids
+        return menu_id, MENU_PRODUCTSET_CACHE[menu_id]
+    time.sleep(0.2)
+    req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}"}
+    r_menu = request_with_backoff(
+        session, "GET", f"https://spesaonline.esselunga.it/commerce/resources/menu/{menu_id}",
+        headers=req_headers, timeout=15
+    )
+    ps_ids = find_product_set_ids(r_menu.json()) if r_menu is not None else []
+    MENU_PRODUCTSET_CACHE[menu_id] = ps_ids
+    return menu_id, ps_ids
 
-    if not product_set_ids:
-        return []
-
+def fetch_productset_batch(session: requests.Session, headers: dict, menu_id: str, ps_ids: list[int]) -> list[dict]:
+    req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}"}
     plp_url = "https://spesaonline.esselunga.it/commerce/resources/displayable/productset"
     all_entities = []
     start = 0
-    page_size = 200
 
     while True:
-        time.sleep(0.35)
+        time.sleep(0.2)
         payload = {
             "filters": [],
-            "length": page_size,
+            "length": 60,
             "menuItemId": int(menu_id),
-            "productSetIds": product_set_ids,
+            "productSetIds": ps_ids,
             "rmtCookieAllowed": False,
             "sort": None,
             "start": start,
@@ -122,11 +113,10 @@ def fetch_category(session: requests.Session, headers: dict, menu_id: str) -> li
         if r_plp is None:
             break
         entities = (r_plp.json() or {}).get("entities") or []
-        all_entities.extend(entities)
-
-        if len(entities) < page_size:
+        if not entities:
             break
-        start += page_size
+        all_entities.extend(entities)
+        start += len(entities)
 
     return all_entities
 
@@ -139,26 +129,46 @@ def search_catalog(req: QueryRequest):
     session = requests.Session()
     headers = make_headers(cookie)
 
-    matches = {}
-    total_scanned = 0
+    # 1. Resolve productSetIds and deduplicate shelves already covered by another menu item
+    seen_ps_ids: set[int] = set()
+    work_batches: list[tuple[str, list[int]]] = []
     errors = []
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(resolve_menu_product_sets, session, headers, mid) for mid in CATEGORY_MENU_IDS]
+        for future in as_completed(futures):
+            try:
+                mid, ps_ids = future.result()
+                unique_ids = [pid for pid in ps_ids if pid not in seen_ps_ids]
+                if unique_ids:
+                    seen_ps_ids.update(unique_ids)
+                    work_batches.append((mid, unique_ids))
+            except Exception as e:
+                if len(errors) < 3:
+                    errors.append(str(e))
+
+    # 2. Paginate through every unique productSet until exhausted
+    matches = {}
+    unique_products_seen: set[str] = set()
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
         futures = {
-            pool.submit(fetch_category, session, headers, mid): mid
-            for mid in CATEGORY_MENU_IDS
+            pool.submit(fetch_productset_batch, session, headers, mid, ps_ids): mid
+            for mid, ps_ids in work_batches
         }
         for future in as_completed(futures):
             mid = futures[future]
             try:
                 entities = future.result()
-                total_scanned += len(entities)
             except Exception as e:
                 if len(errors) < 3:
                     errors.append(f"{mid}: {str(e)}")
                 continue
 
             for item in entities:
+                code = str(item.get("code") or item.get("id"))
+                unique_products_seen.add(code)
+
                 base_price = item.get("price")
                 disc_price = item.get("discountedPrice")
                 active_price = disc_price if disc_price is not None else base_price
@@ -174,18 +184,15 @@ def search_catalog(req: QueryRequest):
                     continue
 
                 if round(float(active_price), 2) == round(req.target_price, 2):
-                    code = str(item.get("code") or item.get("id"))
+                    brand = (item.get("brand") or "").strip()
+                    name = (item.get("description") or "").strip()
+                    if brand and name.lower().startswith(brand.lower()):
+                        brand = ""
                     promo_texts = [
                         v.get("text", "").strip()
                         for v in (item.get("values") or [])
                         if v.get("text")
                     ]
-
-                    brand = (item.get("brand") or "").strip()
-                    name = (item.get("description") or "").strip()
-                    if brand and name.lower().startswith(brand.lower()):
-                        brand = ""  # Avoid "Mulino Bianco Mulino Bianco..."
-                    
                     matches[code] = {
                         "code": code,
                         "brand": brand,
@@ -199,7 +206,7 @@ def search_catalog(req: QueryRequest):
 
     return {
         "count": len(matches),
-        "total_scanned": total_scanned,
+        "total_scanned": len(unique_products_seen),
         "errors": errors,
         "items": list(matches.values()),
     }
@@ -228,7 +235,7 @@ def mobile_ui():
   <div class="card">
     <h2 style="margin-top:0">Esselunga Price Finder</h2>
     <label>Target Price (€)</label>
-    <input id="price" type="number" step="0.01" value="1.99" />
+    <input id="price" type="number" step="0.01" value="1.05" />
 
     <label><input id="discounts" type="checkbox" style="width:auto" /> Only discounted items</label>
 
@@ -252,7 +259,7 @@ def mobile_ui():
       localStorage.setItem('ess_cookie', cookie);
 
       btn.disabled = true;
-      btn.textContent = 'Scanning catalog (~15-25s)...';
+      btn.textContent = 'Scanning full catalog (~30-45s)...';
       resDiv.innerHTML = '';
 
       try {
@@ -273,11 +280,11 @@ def mobile_ui():
 
         resDiv.innerHTML = `<div class="card">
           <strong>${data.count} items found</strong>
-          <div class="meta">Scanned ${data.total_scanned} total products across catalog</div>
+          <div class="meta">Scanned ${data.total_scanned} unique products across catalog</div>
           ${errHtml}` +
           data.items.map(i => `
             <div class="item">
-              <div><strong>${i.brand}</strong> ${i.name}</div>
+              <div>${i.brand ? `<strong>${i.brand}</strong> ` : ''}${i.name}</div>
               <div>€${i.price.toFixed(2)} <span class="meta">${i.unit_price}</span> ${i.discounted ? `<span class="badge">Was €${i.original_price.toFixed(2)}</span>` : ''}</div>
               ${i.promo ? `<div class="meta">${i.promo}</div>` : ''}
             </div>`).join('') + `</div>`;
