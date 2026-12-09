@@ -409,8 +409,11 @@ def mobile_ui():
       const maxVal = parseFloat(document.getElementById('maxPrice').value);
 
       btn.disabled = true;
-      btn.textContent = 'Searching...';
-      resDiv.innerHTML = '';
+      btn.textContent = 'Scanning...';
+      resDiv.innerHTML = `<div class="card">
+        <div id="progText" style="font-size:14px;font-weight:600">Connecting to Esselunga...</div>
+        <div class="prog-wrap"><div id="progBar" class="prog-bar"></div></div>
+      </div>`;
 
       try {
         const res = await fetch('/api/search', {
@@ -424,18 +427,49 @@ def mobile_ui():
             cookie: cookie
           })
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Request failed');
-        document.getElementById('refresh').checked = false;
 
-        const errHtml = (data.errors && data.errors.length)
-          ? `<div class="meta" style="color:#b00017">Errors: ${data.errors.join(' | ')}</div>` : '';
+        if (!res.ok) {
+          const err = await res.json();
+          throw new Error(err.detail || 'Request failed');
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let finalData = null;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\\n');
+          buffer = lines.pop();
+
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line);
+            if (msg.type === 'progress') {
+              const pText = document.getElementById('progText');
+              const pBar = document.getElementById('progBar');
+              if (pText) pText.textContent = msg.step;
+              if (pBar) pBar.style.width = msg.percent + '%';
+            } else if (msg.type === 'done') {
+              finalData = msg;
+            }
+          }
+        }
+
+        document.getElementById('refresh').checked = false;
+        if (!finalData) throw new Error('Stream ended unexpectedly.');
+
+        const errHtml = (finalData.errors && finalData.errors.length)
+          ? `<div class="meta" style="color:#b00017">Errors: ${finalData.errors.join(' | ')}</div>` : '';
 
         resDiv.innerHTML = `<div class="card">
-          <strong>${data.count} items found</strong>
-          <div class="meta">Scanned ${data.total_scanned} products in ${data.elapsed_seconds}s ${data.from_cache ? '(instant cache)' : '(live fetch)'}</div>
+          <strong>${finalData.count} items found</strong>
+          <div class="meta">Scanned ${finalData.total_scanned} products in ${finalData.elapsed_seconds}s ${finalData.from_cache ? '(instant cache)' : '(live fetch)'}</div>
           ${errHtml}` +
-          data.items.map(i => `
+          finalData.items.map(i => `
             <div class="item">
               ${i.image ? `<img src="${i.image}" loading="lazy" alt="" />` : ''}
               <div>
