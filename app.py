@@ -3,6 +3,7 @@ import os
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 import requests
 from fastapi import FastAPI, HTTPException
@@ -19,32 +20,34 @@ CATALOG_CACHE: dict[str, tuple[float, list[dict]]] = {}
 JOBS: dict[str, dict] = {}
 
 CATEGORY_MENU_IDS = [
-    # Reparti Alimentari & Bevande principali
-    "300000001002050",  # Pane e Sostitutivi
-    "600000001047248",  # Latte, Yogurt e Uova
-    "600000001047712",  # Pasta, Riso e Sughi
-    "300000001002399",  # Dispensa
-    "600000001047586",  # Caffè, Colazione e Merende
-    "300000001002062",  # Acqua, Bibite e Birra
+    # Stagionali & Novità Alimentari
+    "600000001051062",  # Specialità di Natale
+    "600000001051066",  # Menù delle Feste
+    "600000001033374",  # Aspettando l'Epifania
+    "600000001048359",  # Ultime Occasioni
+    "300000001002633",  # Tutte le Novità
+
+    # Reparti Alimentari & Bevande
     "600000001047175",  # Frutta
     "600000001047177",  # Verdura
     "300000001002007",  # Carne
     "300000001002027",  # Pesce e Sushi
     "600000001047244",  # Formaggi
     "600000001047246",  # Salumi
+    "600000001047248",  # Latte, Yogurt e Uova
+    "300000001002050",  # Pane e Sostitutivi
     "300000001002033",  # Gastronomia
-    "600000001047565",  # Piatti Pronti e Cibi Etnici
-    "300000001019692",  # Patatine e Dolciumi
-    "300000001002075",  # Surgelati e Gelati
     "300000001021465",  # Biologico
     "300000001006876",  # Vegetariano e Vegano
+    "600000001047565",  # Piatti Pronti e Cibi Etnici
+    "600000001047586",  # Caffè, Colazione e Merende
+    "300000001019692",  # Patatine e Dolciumi
+    "600000001047712",  # Pasta, Riso e Sughi
+    "300000001002399",  # Dispensa
+    "300000001002075",  # Surgelati e Gelati
+    "300000001002062",  # Acqua, Bibite e Birra
     "600000001033930",  # Senza Glutine
     "600000001033931",  # Senza Lattosio
-    "600000001048359",  # Ultime Occasioni
-    "300000001002633",  # Tutte le Novità
-    "600000001051062",  # Specialità di Natale
-    "600000001051066",  # Menù delle Feste
-    "600000001033374",  # Aspettando l'Epifania
 ]
 
 
@@ -89,18 +92,60 @@ def find_product_set_ids(node) -> list[int]:
 
 
 def request_with_backoff(session: requests.Session, method: str, url: str, **kwargs) -> Optional[requests.Response]:
-    kwargs.setdefault("timeout", (5, 12))
-    for attempt in range(2):
+    for attempt in range(4):
         resp = session.request(method, url, **kwargs)
         if resp.status_code == 404:
             return None
         if resp.status_code != 429:
             resp.raise_for_status()
             return resp
-        retry_after = int(resp.headers.get("Retry-After", 4 * (attempt + 1)))
+        retry_after = int(resp.headers.get("Retry-After", 2 * (attempt + 1)))
         time.sleep(min(retry_after, 10))
     resp.raise_for_status()
     return resp
+
+
+def resolve_menu_product_sets(session: requests.Session, headers: dict, menu_id: str) -> tuple[str, list[int]]:
+    if menu_id in MENU_PRODUCTSET_CACHE:
+        return menu_id, MENU_PRODUCTSET_CACHE[menu_id]
+    time.sleep(0.25)
+    req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}"}
+    r_menu = request_with_backoff(
+        session, "GET", f"https://spesaonline.esselunga.it/commerce/resources/menu/{menu_id}",
+        headers=req_headers, timeout=15
+    )
+    ps_ids = find_product_set_ids(r_menu.json()) if r_menu is not None else []
+    MENU_PRODUCTSET_CACHE[menu_id] = ps_ids
+    return menu_id, ps_ids
+
+
+def fetch_productset_batch(session: requests.Session, headers: dict, menu_id: str, ps_ids: list[int]) -> list[dict]:
+    req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}"}
+    plp_url = "https://spesaonline.esselunga.it/commerce/resources/displayable/productset"
+    all_entities = []
+    start = 0
+
+    while True:
+        time.sleep(0.25)
+        payload = {
+            "filters": [],
+            "length": 60,
+            "menuItemId": int(menu_id),
+            "productSetIds": ps_ids,
+            "rmtCookieAllowed": False,
+            "sort": None,
+            "start": start,
+        }
+        r_plp = request_with_backoff(session, "POST", plp_url, json=payload, headers=req_headers, timeout=20)
+        if r_plp is None:
+            break
+        entities = (r_plp.json() or {}).get("entities") or []
+        if not entities:
+            break
+        all_entities.extend(entities)
+        start += len(entities)
+
+    return all_entities
 
 
 def normalize_product(item: dict) -> Optional[dict]:
@@ -180,95 +225,54 @@ def run_background_job(job_id: str, cookie: str, low: float, high: float, only_d
 
         session = requests.Session()
         headers = make_headers(cookie)
-        job["step"] = "Testing connection to Esselunga..."
-        job["percent"] = 3
 
-        # Fast 4-second probe
-        first_mid = CATEGORY_MENU_IDS[0]
-        probe = session.get(
-            f"https://spesaonline.esselunga.it/commerce/resources/menu/{first_mid}",
-            headers={**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{first_mid}"},
-            timeout=(4, 8),
-        )
-        if probe.status_code in (401, 403):
-            job.update({
-                "status": "done",
-                "percent": 100,
-                "count": 0,
-                "total_scanned": 0,
-                "from_cache": False,
-                "elapsed_seconds": round(time.time() - t0, 2),
-                "errors": [f"Session cookie rejected (HTTP {probe.status_code}). Paste a fresh Cookie header."],
-                "items": [],
-            })
-            return
-        probe.raise_for_status()
-        MENU_PRODUCTSET_CACHE[first_mid] = find_product_set_ids(probe.json())
-
-        # Step 1: Resolve productSetIds sequentially (1 worker = WAF safe)
         seen_ps_ids: set[int] = set()
         work_batches: list[tuple[str, list[int]]] = []
         errors = []
         total_menus = len(CATEGORY_MENU_IDS)
 
-        for idx, mid in enumerate(CATEGORY_MENU_IDS, start=1):
-            if mid in MENU_PRODUCTSET_CACHE:
-                ps_ids = MENU_PRODUCTSET_CACHE[mid]
-            else:
-                time.sleep(0.45)
-                req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{mid}"}
-                r_menu = request_with_backoff(
-                    session, "GET", f"https://spesaonline.esselunga.it/commerce/resources/menu/{mid}",
-                    headers=req_headers
-                )
-                ps_ids = find_product_set_ids(r_menu.json()) if r_menu is not None else []
-                MENU_PRODUCTSET_CACHE[mid] = ps_ids
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(resolve_menu_product_sets, session, headers, mid) for mid in CATEGORY_MENU_IDS]
+            done_menus = 0
+            for future in as_completed(futures):
+                done_menus += 1
+                try:
+                    mid, ps_ids = future.result()
+                    unique_ids = [pid for pid in ps_ids if pid not in seen_ps_ids]
+                    if unique_ids:
+                        seen_ps_ids.update(unique_ids)
+                        work_batches.append((mid, unique_ids))
+                except Exception as e:
+                    if len(errors) < 3:
+                        errors.append(str(e))
 
-            unique_ids = [pid for pid in ps_ids if pid not in seen_ps_ids]
-            if unique_ids:
-                seen_ps_ids.update(unique_ids)
-                work_batches.append((mid, unique_ids))
+                job["step"] = f"Step 1/2: Categories {done_menus}/{total_menus} ({len(work_batches)} shelves)"
+                job["percent"] = int(5 + (done_menus / total_menus) * 20)
 
-            job["step"] = f"Step 1/2: Categories {idx}/{total_menus} ({len(work_batches)} shelves)"
-            job["percent"] = int(5 + (idx / total_menus) * 20)
-
-        # Step 2: Paginate shelves
         products_by_code: dict[str, dict] = {}
         total_batches = len(work_batches)
-        plp_url = "https://spesaonline.esselunga.it/commerce/resources/displayable/productset"
 
-        for b_idx, (mid, ps_ids) in enumerate(work_batches, start=1):
-            req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{mid}"}
-            start = 0
-            try:
-                while True:
-                    time.sleep(0.45)
-                    payload = {
-                        "filters": [],
-                        "length": 60,
-                        "menuItemId": int(mid),
-                        "productSetIds": ps_ids,
-                        "rmtCookieAllowed": False,
-                        "sort": None,
-                        "start": start,
-                    }
-                    r_plp = request_with_backoff(session, "POST", plp_url, json=payload, headers=req_headers)
-                    if r_plp is None:
-                        break
-                    entities = (r_plp.json() or {}).get("entities") or []
-                    if not entities:
-                        break
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {
+                pool.submit(fetch_productset_batch, session, headers, mid, ps_ids): mid
+                for mid, ps_ids in work_batches
+            }
+            done_batches = 0
+            for future in as_completed(futures):
+                done_batches += 1
+                mid = futures[future]
+                try:
+                    entities = future.result()
                     for raw in entities:
                         norm = normalize_product(raw)
                         if norm:
                             products_by_code[norm["code"]] = norm
-                    start += len(entities)
-            except Exception as e:
-                if len(errors) < 3:
-                    errors.append(f"{mid}: {str(e)}")
+                except Exception as e:
+                    if len(errors) < 3:
+                        errors.append(f"{mid}: {str(e)}")
 
-            job["step"] = f"Step 2/2: Shelf {b_idx}/{total_batches} • {len(products_by_code)} products..."
-            job["percent"] = int(25 + (b_idx / max(total_batches, 1)) * 75)
+                job["step"] = f"Step 2/2: Shelf {done_batches}/{total_batches} • {len(products_by_code)} products..."
+                job["percent"] = int(25 + (done_batches / max(total_batches, 1)) * 75)
 
         catalog_list = list(products_by_code.values())
         if catalog_list:
@@ -293,7 +297,7 @@ def run_background_job(job_id: str, cookie: str, low: float, high: float, only_d
             "total_scanned": 0,
             "from_cache": False,
             "elapsed_seconds": round(time.time() - t0, 2),
-            "errors": [f"Esselunga unreachable right now ({type(e).__name__}: {e}). Wait a few minutes and retry."],
+            "errors": [str(e)],
             "items": [],
         })
 
@@ -311,15 +315,14 @@ def start_search(req: QueryRequest):
     JOBS[job_id] = {
         "status": "running",
         "step": "Starting scan...",
-        "percent": 1,
+        "percent": 2,
     }
 
-    t = threading.Thread(
+    threading.Thread(
         target=run_background_job,
         args=(job_id, cookie, low, high, req.only_discounts, req.force_refresh),
         daemon=True,
-    )
-    t.start()
+    ).start()
     return {"job_id": job_id}
 
 
@@ -365,11 +368,11 @@ def mobile_ui():
     <div class="row">
       <div>
         <label>Min Price (€)</label>
-        <input id="minPrice" type="number" step="0.01" min="0" value="1.45" />
+        <input id="minPrice" type="number" step="0.01" min="0" value="1.00" />
       </div>
       <div>
         <label>Max Price (€)</label>
-        <input id="maxPrice" type="number" step="0.01" min="0" value="1.45" />
+        <input id="maxPrice" type="number" step="0.01" min="0" value="1.10" />
       </div>
     </div>
 
