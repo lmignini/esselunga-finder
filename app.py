@@ -1,3 +1,4 @@
+import hashlib
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -10,31 +11,51 @@ from pydantic import BaseModel
 app = FastAPI()
 
 DEFAULT_COOKIE = os.environ.get("ESSELUNGA_COOKIE", "")
+CACHE_TTL_SECONDS = 1200  # 20 minutes
 
-# In-memory cache so we only fetch /menu/{id} once per container session
+# In-memory caches
 MENU_PRODUCTSET_CACHE: dict[str, list[int]] = {}
+CATALOG_CACHE: dict[str, tuple[float, list[dict]]] = {}
 
 CATEGORY_MENU_IDS = [
-    "600000001051036", "600000001051037", "600000001051042", "600000001051062",
-    "600000001051066", "600000001048359", "600000001048536", "600000001048541",
-    "600000001048542", "600000001048543", "600000001048544", "600000001048545",
-    "600000001048546", "600000001048547", "600000001048548", "600000001048549",
-    "600000001048550", "600000001048551", "600000001048552", "600000001050393",
-    "600000001048553", "600000001033374", "600000001047175", "600000001047177",
-    "300000001002007", "300000001002027", "600000001047244", "600000001047246",
-    "600000001047248", "300000001002050", "300000001002033", "300000001021465",
-    "300000001006876", "600000001047565", "600000001047586", "300000001019692",
-    "600000001047712", "300000001002399", "300000001002075", "300000001002062",
-    "300000001002081", "300000001002206", "300000001034067", "300000001034208",
-    "300000001002264", "300000001002278", "300000001024351", "300000001021339",
-    "300000001002633", "300000001033315", "600000001049662", "300000001033930",
-    "600000001033931", "300000001002681", "600000001050328", "300000001003458",
+    # Stagionali & Novità Alimentari
+    "600000001051062",  # Specialità di Natale
+    "600000001051066",  # Menù delle Feste
+    "600000001033374",  # Aspettando l'Epifania
+    "600000001048359",  # Ultime Occasioni
+    "300000001002633",  # Tutte le Novità
+
+    # Reparti Alimentari & Bevande (coprono anche tutti i prodotti a marchio Esselunga)
+    "600000001047175",  # Frutta
+    "600000001047177",  # Verdura
+    "300000001002007",  # Carne
+    "300000001002027",  # Pesce e Sushi
+    "600000001047244",  # Formaggi
+    "600000001047246",  # Salumi
+    "600000001047248",  # Latte, Yogurt e Uova
+    "300000001002050",  # Pane e Sostitutivi
+    "300000001002033",  # Gastronomia
+    "300000001021465",  # Biologico
+    "300000001006876",  # Vegetariano e Vegano
+    "600000001047565",  # Piatti Pronti e Cibi Etnici
+    "600000001047586",  # Caffè, Colazione e Merende
+    "300000001019692",  # Patatine e Dolciumi
+    "600000001047712",  # Pasta, Riso e Sughi
+    "300000001002399",  # Dispensa
+    "300000001002075",  # Surgelati e Gelati
+    "300000001002062",  # Acqua, Bibite e Birra
+    "600000001033930",  # Senza Glutine
+    "300000001033931",  # Senza Lattosio
 ]
 
+
 class QueryRequest(BaseModel):
-    target_price: float
+    min_price: float
+    max_price: float
     only_discounts: bool = False
+    force_refresh: bool = False
     cookie: Optional[str] = None
+
 
 def make_headers(cookie: str) -> dict:
     return {
@@ -46,6 +67,7 @@ def make_headers(cookie: str) -> dict:
         "X-Page-Path": "supermercato",
         "Cookie": " ".join(cookie.split()),
     }
+
 
 def find_product_set_ids(node) -> list[int]:
     ids = []
@@ -66,6 +88,7 @@ def find_product_set_ids(node) -> list[int]:
             ids.extend(find_product_set_ids(item))
     return list(dict.fromkeys(ids))
 
+
 def request_with_backoff(session: requests.Session, method: str, url: str, **kwargs) -> Optional[requests.Response]:
     for attempt in range(4):
         resp = session.request(method, url, **kwargs)
@@ -79,10 +102,11 @@ def request_with_backoff(session: requests.Session, method: str, url: str, **kwa
     resp.raise_for_status()
     return resp
 
+
 def resolve_menu_product_sets(session: requests.Session, headers: dict, menu_id: str) -> tuple[str, list[int]]:
     if menu_id in MENU_PRODUCTSET_CACHE:
         return menu_id, MENU_PRODUCTSET_CACHE[menu_id]
-    time.sleep(0.2)
+    time.sleep(0.12)
     req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}"}
     r_menu = request_with_backoff(
         session, "GET", f"https://spesaonline.esselunga.it/commerce/resources/menu/{menu_id}",
@@ -92,6 +116,7 @@ def resolve_menu_product_sets(session: requests.Session, headers: dict, menu_id:
     MENU_PRODUCTSET_CACHE[menu_id] = ps_ids
     return menu_id, ps_ids
 
+
 def fetch_productset_batch(session: requests.Session, headers: dict, menu_id: str, ps_ids: list[int]) -> list[dict]:
     req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}"}
     plp_url = "https://spesaonline.esselunga.it/commerce/resources/displayable/productset"
@@ -99,7 +124,7 @@ def fetch_productset_batch(session: requests.Session, headers: dict, menu_id: st
     start = 0
 
     while True:
-        time.sleep(0.2)
+        time.sleep(0.12)
         payload = {
             "filters": [],
             "length": 60,
@@ -120,21 +145,65 @@ def fetch_productset_batch(session: requests.Session, headers: dict, menu_id: st
 
     return all_entities
 
-@app.post("/api/search")
-def search_catalog(req: QueryRequest):
-    cookie = req.cookie or DEFAULT_COOKIE
-    if not cookie:
-        raise HTTPException(status_code=400, detail="Missing Esselunga session cookie.")
+
+def normalize_product(item: dict) -> Optional[dict]:
+    base_price = item.get("price")
+    disc_price = item.get("discountedPrice")
+    active_price = disc_price if disc_price is not None else base_price
+    if active_price is None:
+        return None
+
+    code = str(item.get("code") or item.get("id"))
+    brand = (item.get("brand") or "").strip()
+    name = (item.get("description") or "").strip()
+    if brand and name.lower().startswith(brand.lower()):
+        brand = ""
+
+    images = item.get("images") or []
+    thumb = (images[0].get("small") if images and isinstance(images[0], dict) else None) or item.get("imageURL") or ""
+
+    promo_texts = [
+        v.get("text", "").strip()
+        for v in (item.get("values") or [])
+        if v.get("text")
+    ]
+
+    is_discounted = (
+        disc_price is not None
+        and base_price is not None
+        and float(disc_price) < float(base_price)
+    )
+
+    return {
+        "code": code,
+        "brand": brand,
+        "name": name,
+        "image": thumb,
+        "unit_price": (item.get("label") or "").strip(),
+        "price": float(active_price),
+        "original_price": float(base_price) if base_price else None,
+        "discounted": is_discounted,
+        "promo": " • ".join(promo_texts),
+    }
+
+
+def load_catalog(cookie: str, force_refresh: bool) -> tuple[list[dict], list[str], bool]:
+    cache_key = hashlib.sha256(cookie.encode("utf-8")).hexdigest()[:16]
+    now = time.time()
+
+    if not force_refresh and cache_key in CATALOG_CACHE:
+        cached_at, cached_items = CATALOG_CACHE[cache_key]
+        if now - cached_at < CACHE_TTL_SECONDS and cached_items:
+            return cached_items, [], True
 
     session = requests.Session()
     headers = make_headers(cookie)
 
-    # 1. Resolve productSetIds and deduplicate shelves already covered by another menu item
     seen_ps_ids: set[int] = set()
     work_batches: list[tuple[str, list[int]]] = []
     errors = []
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(resolve_menu_product_sets, session, headers, mid) for mid in CATEGORY_MENU_IDS]
         for future in as_completed(futures):
             try:
@@ -147,11 +216,8 @@ def search_catalog(req: QueryRequest):
                 if len(errors) < 3:
                     errors.append(str(e))
 
-    # 2. Paginate through every unique productSet until exhausted
-    matches = {}
-    unique_products_seen: set[str] = set()
-
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    products_by_code: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {
             pool.submit(fetch_productset_batch, session, headers, mid, ps_ids): mid
             for mid, ps_ids in work_batches
@@ -165,51 +231,49 @@ def search_catalog(req: QueryRequest):
                     errors.append(f"{mid}: {str(e)}")
                 continue
 
-            for item in entities:
-                code = str(item.get("code") or item.get("id"))
-                unique_products_seen.add(code)
+            for raw in entities:
+                norm = normalize_product(raw)
+                if norm:
+                    products_by_code[norm["code"]] = norm
 
-                base_price = item.get("price")
-                disc_price = item.get("discountedPrice")
-                active_price = disc_price if disc_price is not None else base_price
-                if active_price is None:
-                    continue
+    catalog_list = list(products_by_code.values())
+    if catalog_list:
+        CATALOG_CACHE[cache_key] = (now, catalog_list)
+    return catalog_list, errors, False
 
-                is_discounted = (
-                    disc_price is not None
-                    and base_price is not None
-                    and float(disc_price) < float(base_price)
-                )
-                if req.only_discounts and not is_discounted:
-                    continue
 
-                if round(float(active_price), 2) == round(req.target_price, 2):
-                    brand = (item.get("brand") or "").strip()
-                    name = (item.get("description") or "").strip()
-                    if brand and name.lower().startswith(brand.lower()):
-                        brand = ""
-                    promo_texts = [
-                        v.get("text", "").strip()
-                        for v in (item.get("values") or [])
-                        if v.get("text")
-                    ]
-                    matches[code] = {
-                        "code": code,
-                        "brand": brand,
-                        "name": name,
-                        "unit_price": (item.get("label") or "").strip(),
-                        "price": float(active_price),
-                        "original_price": float(base_price) if base_price else None,
-                        "discounted": is_discounted,
-                        "promo": " • ".join(promo_texts),
-                    }
+@app.post("/api/search")
+def search_catalog(req: QueryRequest):
+    cookie = " ".join((req.cookie or DEFAULT_COOKIE).split())
+    if not cookie:
+        raise HTTPException(status_code=400, detail="Missing Esselunga session cookie.")
+
+    low = round(min(req.min_price, req.max_price), 2)
+    high = round(max(req.min_price, req.max_price), 2)
+
+    t0 = time.time()
+    catalog, errors, from_cache = load_catalog(cookie, req.force_refresh)
+
+    matches = []
+    for item in catalog:
+        if req.only_discounts and not item["discounted"]:
+            continue
+        p = round(item["price"], 2)
+        if low <= p <= high:
+            matches.append(item)
+
+    matches.sort(key=lambda x: (x["price"], x["name"]))
+    elapsed = round(time.time() - t0, 2)
 
     return {
         "count": len(matches),
-        "total_scanned": len(unique_products_seen),
+        "total_scanned": len(catalog),
+        "from_cache": from_cache,
+        "elapsed_seconds": elapsed,
         "errors": errors,
-        "items": list(matches.values()),
+        "items": matches,
     }
+
 
 @app.get("/", response_class=HTMLResponse)
 def mobile_ui():
@@ -222,22 +286,39 @@ def mobile_ui():
   <style>
     body { font-family: system-ui, sans-serif; max-width: 520px; margin: 0 auto; padding: 16px; background: #f7f7f8; }
     .card { background: #fff; padding: 16px; border-radius: 12px; box-shadow: 0 1px 4px rgba(0,0,0,.08); margin-bottom: 16px; }
+    .row { display: flex; gap: 10px; }
+    .row > div { flex: 1; }
     label { display: block; font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
     input, textarea, button { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid #ccc; font-size: 15px; }
     button { background: #d6001c; color: #fff; border: none; font-weight: 700; margin-top: 14px; cursor: pointer; }
     button:disabled { opacity: 0.6; }
-    .item { border-bottom: 1px solid #eee; padding: 10px 0; }
+    .item { display: flex; gap: 12px; align-items: center; border-bottom: 1px solid #eee; padding: 10px 0; }
+    .item img { width: 56px; height: 56px; object-fit: contain; border-radius: 6px; background: #fafafa; flex-shrink: 0; }
     .badge { background: #ffe5e8; color: #b00017; padding: 2px 6px; border-radius: 4px; font-size: 12px; font-weight: 600; }
-    .meta { font-size: 12px; color: #666; margin-top: 4px; }
+    .meta { font-size: 12px; color: #666; margin-top: 3px; }
+    .checks { display: flex; gap: 16px; margin-top: 10px; font-size: 13px; font-weight: 600; }
+    .checks label { margin: 0; display: flex; align-items: center; gap: 5px; cursor: pointer; }
+    .checks input { width: auto; }
   </style>
 </head>
 <body>
   <div class="card">
     <h2 style="margin-top:0">Esselunga Price Finder</h2>
-    <label>Target Price (€)</label>
-    <input id="price" type="number" step="0.01" value="1.05" />
+    <div class="row">
+      <div>
+        <label>Min Price (€)</label>
+        <input id="minPrice" type="number" step="0.01" min="0" value="1.00" />
+      </div>
+      <div>
+        <label>Max Price (€)</label>
+        <input id="maxPrice" type="number" step="0.01" min="0" value="1.10" />
+      </div>
+    </div>
 
-    <label><input id="discounts" type="checkbox" style="width:auto" /> Only discounted items</label>
+    <div class="checks">
+      <label><input id="discounts" type="checkbox" /> Only discounted</label>
+      <label><input id="refresh" type="checkbox" /> Refresh catalog</label>
+    </div>
 
     <details style="margin-top:10px" open>
       <summary style="font-size:13px;font-weight:600;cursor:pointer">Session Cookie</summary>
@@ -245,7 +326,7 @@ def mobile_ui():
       <textarea id="cookie" rows="3" placeholder="Paste Esselunga Cookie header..."></textarea>
     </details>
 
-    <button id="btn" onclick="runQuery()">Search Current Catalog</button>
+    <button id="btn" onclick="runQuery()">Search Catalog</button>
   </div>
   <div id="results"></div>
 
@@ -258,8 +339,11 @@ def mobile_ui():
       const cookie = document.getElementById('cookie').value;
       localStorage.setItem('ess_cookie', cookie);
 
+      const minVal = parseFloat(document.getElementById('minPrice').value);
+      const maxVal = parseFloat(document.getElementById('maxPrice').value);
+
       btn.disabled = true;
-      btn.textContent = 'Scanning full catalog (~30-45s)...';
+      btn.textContent = 'Searching...';
       resDiv.innerHTML = '';
 
       try {
@@ -267,32 +351,38 @@ def mobile_ui():
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            target_price: parseFloat(document.getElementById('price').value),
+            min_price: isNaN(minVal) ? 0 : minVal,
+            max_price: isNaN(maxVal) ? (isNaN(minVal) ? 0 : minVal) : maxVal,
             only_discounts: document.getElementById('discounts').checked,
+            force_refresh: document.getElementById('refresh').checked,
             cookie: cookie
           })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Request failed');
+        document.getElementById('refresh').checked = false;
 
         const errHtml = (data.errors && data.errors.length)
           ? `<div class="meta" style="color:#b00017">Errors: ${data.errors.join(' | ')}</div>` : '';
 
         resDiv.innerHTML = `<div class="card">
           <strong>${data.count} items found</strong>
-          <div class="meta">Scanned ${data.total_scanned} unique products across catalog</div>
+          <div class="meta">Scanned ${data.total_scanned} products in ${data.elapsed_seconds}s ${data.from_cache ? '(instant cache)' : '(live fetch)'}</div>
           ${errHtml}` +
           data.items.map(i => `
             <div class="item">
-              <div>${i.brand ? `<strong>${i.brand}</strong> ` : ''}${i.name}</div>
-              <div>€${i.price.toFixed(2)} <span class="meta">${i.unit_price}</span> ${i.discounted ? `<span class="badge">Was €${i.original_price.toFixed(2)}</span>` : ''}</div>
-              ${i.promo ? `<div class="meta">${i.promo}</div>` : ''}
+              ${i.image ? `<img src="${i.image}" loading="lazy" alt="" />` : ''}
+              <div>
+                <div>${i.brand ? `<strong>${i.brand}</strong> ` : ''}${i.name}</div>
+                <div><strong>€${i.price.toFixed(2)}</strong> <span class="meta">${i.unit_price}</span> ${i.discounted ? `<span class="badge">Was €${i.original_price.toFixed(2)}</span>` : ''}</div>
+                ${i.promo ? `<div class="meta">${i.promo}</div>` : ''}
+              </div>
             </div>`).join('') + `</div>`;
       } catch (e) {
         resDiv.innerHTML = `<div class="card" style="color:#b00017">${e.message}</div>`;
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Search Current Catalog';
+        btn.textContent = 'Search Catalog';
       }
     }
   </script>
