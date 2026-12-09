@@ -8,13 +8,25 @@ from pydantic import BaseModel
 
 app = FastAPI()
 
-# Default credentials (can be overridden from the mobile UI)
 DEFAULT_COOKIE = os.environ.get("ESSELUNGA_COOKIE", "")
 DEFAULT_CSRF = os.environ.get("ESSELUNGA_CSRF", "")
 
-# Add your frequently used leaf category menu_ids here (from DevTools Network tab)
+
 CATEGORY_MENU_IDS = [
-    "600000001047181",  # Example category ID
+    "600000001051036", "600000001051037", "600000001051042", "600000001051062",
+    "600000001051066", "600000001048359", "600000001048536", "600000001048541",
+    "600000001048542", "600000001048543", "600000001048544", "600000001048545",
+    "600000001048546", "600000001048547", "600000001048548", "600000001048549",
+    "600000001048550", "600000001048551", "600000001048552", "600000001050393",
+    "600000001048553", "600000001033374", "600000001047175", "600000001047177",
+    "300000001002007", "300000001002027", "600000001047244", "600000001047246",
+    "600000001047248", "300000001002050", "300000001002033", "300000001021465",
+    "300000001006876", "600000001047565", "600000001047586", "300000001019692",
+    "600000001047712", "300000001002399", "300000001002075", "300000001002062",
+    "300000001002081", "300000001002206", "600000001034067", "600000001034208",
+    "300000001002264", "300000001002278", "300000001024351", "300000001021339",
+    "300000001002633", "600000001033315", "600000001049662", "600000001033930",
+    "600000001033931", "300000001002681", "600000001050328", "300000001003458",
 ]
 
 class QueryRequest(BaseModel):
@@ -25,37 +37,74 @@ class QueryRequest(BaseModel):
     store_endpoint: Optional[str] = None
     store_payload: Optional[dict] = None
 
-def make_headers(cookie: str, csrf: str) -> dict:
-    return {
-        "User-Agent": "Mozilla/5.0",
+def make_headers(cookie: str, csrf: Optional[str] = None) -> dict:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
         "Accept": "application/json, text/plain, */*",
-        "Content-Type": "application/json",
+        "Content-Type": "application/json;charset=UTF-8",
         "Origin": "https://spesaonline.esselunga.it",
         "Referer": "https://spesaonline.esselunga.it/",
+        "X-Page-Path": "supermercato",
         "Cookie": cookie.strip(),
-        "X-CSRF-TOKEN": csrf.strip(),
     }
+    if csrf and csrf.strip():
+        headers["X-CSRF-TOKEN"] = csrf.strip()
+    return headers
+
+def extract_items_recursive(node, found: list):
+    """Extracts product dicts from Esselunga's displayable/productset JSON structure."""
+    if isinstance(node, dict):
+        code = node.get("code") or node.get("productId") or node.get("id")
+        name = node.get("description") or node.get("name") or node.get("label")
+        raw_price = node.get("price")
+        raw_disc = node.get("discountedPrice")
+
+        if isinstance(raw_price, dict):
+            raw_price = raw_price.get("value") or raw_price.get("amount")
+        if isinstance(raw_disc, dict):
+            raw_disc = raw_disc.get("value") or raw_disc.get("amount")
+
+        if code and name and isinstance(raw_price, (int, float)):
+            found.append({
+                "code": str(code),
+                "brand": node.get("brand", ""),
+                "description": str(name).strip(),
+                "price": float(raw_price),
+                "discountedPrice": float(raw_disc) if isinstance(raw_disc, (int, float)) else None,
+                "promoLabel": node.get("promoLabel", ""),
+            })
+        for val in node.values():
+            extract_items_recursive(val, found)
+    elif isinstance(node, list):
+        for elem in node:
+            extract_items_recursive(elem, found)
 
 def fetch_category(session: requests.Session, headers: dict, menu_id: str) -> list[dict]:
+    req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}"}
     menu_url = f"https://spesaonline.esselunga.it/commerce/resources/menu/{menu_id}"
-    r_menu = session.get(menu_url, headers=headers, timeout=15)
+    r_menu = session.get(menu_url, headers=req_headers, timeout=15)
     if r_menu.status_code in (401, 403):
-        raise PermissionError("Cookie expired or invalid CSRF token.")
+        raise PermissionError("Session cookie expired or blocked (401/403).")
     r_menu.raise_for_status()
 
-    product_set_ids = r_menu.json().get("productSetIds", [])
+    menu_data = r_menu.json()
+    product_set_ids = menu_data.get("productSetIds", [])
     if not product_set_ids:
-        return []
+        items = []
+        extract_items_recursive(menu_data, items)
+        return items
 
     plp_url = "https://spesaonline.esselunga.it/commerce/resources/displayable/productset"
     r_plp = session.post(
         plp_url,
         json={"productSetIds": product_set_ids, "start": 0, "length": 250},
-        headers=headers,
+        headers=req_headers,
         timeout=20,
     )
     r_plp.raise_for_status()
-    return r_plp.json().get("displayables", [])
+    items = []
+    extract_items_recursive(r_plp.json(), items)
+    return items
 
 @app.post("/api/search")
 def search_catalog(req: QueryRequest):
@@ -67,7 +116,6 @@ def search_catalog(req: QueryRequest):
     session = requests.Session()
     headers = make_headers(cookie, csrf)
 
-    # Optional: switch active shop before querying products
     if req.store_endpoint and req.store_payload:
         r_store = session.post(
             req.store_endpoint, json=req.store_payload, headers=headers, timeout=15
@@ -100,7 +148,7 @@ def search_catalog(req: QueryRequest):
                     continue
 
                 if round(float(active_price), 2) == round(req.target_price, 2):
-                    code = str(item.get("code") or item.get("id"))
+                    code = item["code"]
                     matches[code] = {
                         "code": code,
                         "brand": item.get("brand", ""),
@@ -140,18 +188,10 @@ def mobile_ui():
 
     <label><input id="discounts" type="checkbox" style="width:auto" /> Only discounted items</label>
 
-    <label>Shop Preset</label>
-    <select id="shop">
-      <option value="">Use shop currently active in Cookie</option>
-      <!-- Add your captured shop JSON payloads here -->
-    </select>
-
-    <details style="margin-top:10px">
-      <summary style="font-size:13px;font-weight:600;cursor:pointer">Session Cookie & CSRF Token</summary>
+    <details style="margin-top:10px" open>
+      <summary style="font-size:13px;font-weight:600;cursor:pointer">Session Cookie</summary>
       <label>Cookie Header</label>
       <textarea id="cookie" rows="3" placeholder="Paste Esselunga Cookie header..."></textarea>
-      <label>X-CSRF-TOKEN</label>
-      <input id="csrf" type="text" placeholder="Paste X-CSRF-TOKEN..." />
     </details>
 
     <button id="btn" onclick="runQuery()">Search Current Catalog</button>
@@ -160,15 +200,12 @@ def mobile_ui():
 
   <script>
     document.getElementById('cookie').value = localStorage.getItem('ess_cookie') || '';
-    document.getElementById('csrf').value = localStorage.getItem('ess_csrf') || '';
 
     async function runQuery() {
       const btn = document.getElementById('btn');
       const resDiv = document.getElementById('results');
       const cookie = document.getElementById('cookie').value;
-      const csrf = document.getElementById('csrf').value;
       localStorage.setItem('ess_cookie', cookie);
-      localStorage.setItem('ess_csrf', csrf);
 
       btn.disabled = true;
       btn.textContent = 'Querying Esselunga...';
@@ -181,8 +218,7 @@ def mobile_ui():
           body: JSON.stringify({
             target_price: parseFloat(document.getElementById('price').value),
             only_discounts: document.getElementById('discounts').checked,
-            cookie: cookie,
-            csrf_token: csrf
+            cookie: cookie
           })
         });
         const data = await res.json();
