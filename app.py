@@ -1,12 +1,12 @@
 import hashlib
-import json
 import os
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Generator, Optional
+import uuid
+from typing import Optional
 import requests
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 app = FastAPI()
@@ -16,36 +16,35 @@ CACHE_TTL_SECONDS = 1200  # 20 minutes
 
 MENU_PRODUCTSET_CACHE: dict[str, list[int]] = {}
 CATALOG_CACHE: dict[str, tuple[float, list[dict]]] = {}
+JOBS: dict[str, dict] = {}
 
 CATEGORY_MENU_IDS = [
-    # Stagionali & Novità Alimentari
-    "600000001051062",  # Specialità di Natale
-    "600000001051066",  # Menù delle Feste
-    "600000001033374",  # Aspettando l'Epifania
-    "600000001048359",  # Ultime Occasioni
-    "300000001002633",  # Tutte le Novità
-
-    # Reparti Alimentari & Bevande
+    # Reparti Alimentari & Bevande principali
+    "300000001002050",  # Pane e Sostitutivi
+    "600000001047248",  # Latte, Yogurt e Uova
+    "600000001047712",  # Pasta, Riso e Sughi
+    "300000001002399",  # Dispensa
+    "600000001047586",  # Caffè, Colazione e Merende
+    "300000001002062",  # Acqua, Bibite e Birra
     "600000001047175",  # Frutta
     "600000001047177",  # Verdura
     "300000001002007",  # Carne
     "300000001002027",  # Pesce e Sushi
     "600000001047244",  # Formaggi
     "600000001047246",  # Salumi
-    "600000001047248",  # Latte, Yogurt e Uova
-    "300000001002050",  # Pane e Sostitutivi
     "300000001002033",  # Gastronomia
+    "600000001047565",  # Piatti Pronti e Cibi Etnici
+    "300000001019692",  # Patatine e Dolciumi
+    "300000001002075",  # Surgelati e Gelati
     "300000001021465",  # Biologico
     "300000001006876",  # Vegetariano e Vegano
-    "600000001047565",  # Piatti Pronti e Cibi Etnici
-    "600000001047586",  # Caffè, Colazione e Merende
-    "300000001019692",  # Patatine e Dolciumi
-    "600000001047712",  # Pasta, Riso e Sughi
-    "300000001002399",  # Dispensa
-    "300000001002075",  # Surgelati e Gelati
-    "300000001002062",  # Acqua, Bibite e Birra
     "600000001033930",  # Senza Glutine
-    "300000001033931",  # Senza Lattosio
+    "600000001033931",  # Senza Lattosio
+    "600000001048359",  # Ultime Occasioni
+    "300000001002633",  # Tutte le Novità
+    "600000001051062",  # Specialità di Natale
+    "600000001051066",  # Menù delle Feste
+    "600000001033374",  # Aspettando l'Epifania
 ]
 
 
@@ -90,68 +89,18 @@ def find_product_set_ids(node) -> list[int]:
 
 
 def request_with_backoff(session: requests.Session, method: str, url: str, **kwargs) -> Optional[requests.Response]:
-    kwargs.setdefault("timeout", (6, 15))
-    for attempt in range(3):
-        try:
-            resp = session.request(method, url, **kwargs)
-        except requests.exceptions.ConnectTimeout:
-            if attempt == 2:
-                raise
-            time.sleep(2 * (attempt + 1))
-            continue
-
+    kwargs.setdefault("timeout", (5, 12))
+    for attempt in range(2):
+        resp = session.request(method, url, **kwargs)
         if resp.status_code == 404:
             return None
         if resp.status_code != 429:
             resp.raise_for_status()
             return resp
-        retry_after = int(resp.headers.get("Retry-After", 3 * (attempt + 1)))
+        retry_after = int(resp.headers.get("Retry-After", 4 * (attempt + 1)))
         time.sleep(min(retry_after, 10))
     resp.raise_for_status()
     return resp
-
-
-def resolve_menu_product_sets(session: requests.Session, headers: dict, menu_id: str) -> tuple[str, list[int]]:
-    if menu_id in MENU_PRODUCTSET_CACHE:
-        return menu_id, MENU_PRODUCTSET_CACHE[menu_id]
-    time.sleep(0.30)
-    req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}"}
-    r_menu = request_with_backoff(
-        session, "GET", f"https://spesaonline.esselunga.it/commerce/resources/menu/{menu_id}",
-        headers=req_headers
-    )
-    ps_ids = find_product_set_ids(r_menu.json()) if r_menu is not None else []
-    MENU_PRODUCTSET_CACHE[menu_id] = ps_ids
-    return menu_id, ps_ids
-
-
-def fetch_productset_batch(session: requests.Session, headers: dict, menu_id: str, ps_ids: list[int]) -> list[dict]:
-    req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}"}
-    plp_url = "https://spesaonline.esselunga.it/commerce/resources/displayable/productset"
-    all_entities = []
-    start = 0
-
-    while True:
-        time.sleep(0.30)
-        payload = {
-            "filters": [],
-            "length": 60,
-            "menuItemId": int(menu_id),
-            "productSetIds": ps_ids,
-            "rmtCookieAllowed": False,
-            "sort": None,
-            "start": start,
-        }
-        r_plp = request_with_backoff(session, "POST", plp_url, json=payload, headers=req_headers)
-        if r_plp is None:
-            break
-        entities = (r_plp.json() or {}).get("entities") or []
-        if not entities:
-            break
-        all_entities.extend(entities)
-        start += len(entities)
-
-    return all_entities
 
 
 def normalize_product(item: dict) -> Optional[dict]:
@@ -207,136 +156,179 @@ def filter_catalog(catalog: list[dict], low: float, high: float, only_discounts:
     return matches
 
 
-def stream_search(req: QueryRequest) -> Generator[str, None, None]:
-    cookie = " ".join((req.cookie or DEFAULT_COOKIE).split())
-    low = round(min(req.min_price, req.max_price), 2)
-    high = round(max(req.min_price, req.max_price), 2)
+def run_background_job(job_id: str, cookie: str, low: float, high: float, only_discounts: bool, force_refresh: bool):
+    job = JOBS[job_id]
     t0 = time.time()
-
     cache_key = hashlib.sha256(cookie.encode("utf-8")).hexdigest()[:16]
-    now = time.time()
 
-    # Fast path: serve from 20-minute RAM cache
-    if not req.force_refresh and cache_key in CATALOG_CACHE:
-        cached_at, cached_items = CATALOG_CACHE[cache_key]
-        if now - cached_at < CACHE_TTL_SECONDS and cached_items:
-            matches = filter_catalog(cached_items, low, high, req.only_discounts)
-            yield json.dumps({
-                "type": "done",
-                "count": len(matches),
-                "total_scanned": len(cached_items),
-                "from_cache": True,
+    try:
+        if not force_refresh and cache_key in CATALOG_CACHE:
+            cached_at, cached_items = CATALOG_CACHE[cache_key]
+            if time.time() - cached_at < CACHE_TTL_SECONDS and cached_items:
+                matches = filter_catalog(cached_items, low, high, only_discounts)
+                job.update({
+                    "status": "done",
+                    "percent": 100,
+                    "count": len(matches),
+                    "total_scanned": len(cached_items),
+                    "from_cache": True,
+                    "elapsed_seconds": round(time.time() - t0, 2),
+                    "errors": [],
+                    "items": matches,
+                })
+                return
+
+        session = requests.Session()
+        headers = make_headers(cookie)
+        job["step"] = "Testing connection to Esselunga..."
+        job["percent"] = 3
+
+        # Fast 4-second probe
+        first_mid = CATEGORY_MENU_IDS[0]
+        probe = session.get(
+            f"https://spesaonline.esselunga.it/commerce/resources/menu/{first_mid}",
+            headers={**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{first_mid}"},
+            timeout=(4, 8),
+        )
+        if probe.status_code in (401, 403):
+            job.update({
+                "status": "done",
+                "percent": 100,
+                "count": 0,
+                "total_scanned": 0,
+                "from_cache": False,
                 "elapsed_seconds": round(time.time() - t0, 2),
-                "errors": [],
-                "items": matches,
-            }) + "\n"
+                "errors": [f"Session cookie rejected (HTTP {probe.status_code}). Paste a fresh Cookie header."],
+                "items": [],
+            })
             return
+        probe.raise_for_status()
+        MENU_PRODUCTSET_CACHE[first_mid] = find_product_set_ids(probe.json())
 
-    session = requests.Session()
-    headers = make_headers(cookie)
+        # Step 1: Resolve productSetIds sequentially (1 worker = WAF safe)
+        seen_ps_ids: set[int] = set()
+        work_batches: list[tuple[str, list[int]]] = []
+        errors = []
+        total_menus = len(CATEGORY_MENU_IDS)
 
-    seen_ps_ids: set[int] = set()
-    work_batches: list[tuple[str, list[int]]] = []
-    errors = []
-    consecutive_timeouts = 0
-    total_menus = len(CATEGORY_MENU_IDS)
+        for idx, mid in enumerate(CATEGORY_MENU_IDS, start=1):
+            if mid in MENU_PRODUCTSET_CACHE:
+                ps_ids = MENU_PRODUCTSET_CACHE[mid]
+            else:
+                time.sleep(0.45)
+                req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{mid}"}
+                r_menu = request_with_backoff(
+                    session, "GET", f"https://spesaonline.esselunga.it/commerce/resources/menu/{mid}",
+                    headers=req_headers
+                )
+                ps_ids = find_product_set_ids(r_menu.json()) if r_menu is not None else []
+                MENU_PRODUCTSET_CACHE[mid] = ps_ids
 
-    yield json.dumps({
-        "type": "progress",
-        "step": f"Step 1/2: Checking {total_menus} categories...",
-        "percent": 2,
-    }) + "\n"
+            unique_ids = [pid for pid in ps_ids if pid not in seen_ps_ids]
+            if unique_ids:
+                seen_ps_ids.update(unique_ids)
+                work_batches.append((mid, unique_ids))
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(resolve_menu_product_sets, session, headers, mid) for mid in CATEGORY_MENU_IDS]
-        done_menus = 0
-        for future in as_completed(futures):
-            done_menus += 1
+            job["step"] = f"Step 1/2: Categories {idx}/{total_menus} ({len(work_batches)} shelves)"
+            job["percent"] = int(5 + (idx / total_menus) * 20)
+
+        # Step 2: Paginate shelves
+        products_by_code: dict[str, dict] = {}
+        total_batches = len(work_batches)
+        plp_url = "https://spesaonline.esselunga.it/commerce/resources/displayable/productset"
+
+        for b_idx, (mid, ps_ids) in enumerate(work_batches, start=1):
+            req_headers = {**headers, "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{mid}"}
+            start = 0
             try:
-                mid, ps_ids = future.result()
-                consecutive_timeouts = 0
-                unique_ids = [pid for pid in ps_ids if pid not in seen_ps_ids]
-                if unique_ids:
-                    seen_ps_ids.update(unique_ids)
-                    work_batches.append((mid, unique_ids))
-            except Exception as e:
-                err_msg = str(e)
-                if len(errors) < 3:
-                    errors.append(err_msg)
-                if "ConnectTimeout" in err_msg or "timed out" in err_msg:
-                    consecutive_timeouts += 1
-                    if consecutive_timeouts >= 3 and not work_batches:
-                        for f in futures:
-                            f.cancel()
-                        yield json.dumps({
-                            "type": "done",
-                            "count": 0,
-                            "total_scanned": 0,
-                            "from_cache": False,
-                            "elapsed_seconds": round(time.time() - t0, 2),
-                            "errors": ["Esselunga timed out connections from Azure (temporary WAF rate-limit). Wait 2 minutes and try again."],
-                            "items": [],
-                        }) + "\n"
-                        return
-
-            pct = int(5 + (done_menus / total_menus) * 20)
-            yield json.dumps({
-                "type": "progress",
-                "step": f"Step 1/2: Categories {done_menus}/{total_menus} ({len(work_batches)} shelves queued)",
-                "percent": pct,
-            }) + "\n"
-
-    products_by_code: dict[str, dict] = {}
-    total_batches = len(work_batches)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = {
-            pool.submit(fetch_productset_batch, session, headers, mid, ps_ids): mid
-            for mid, ps_ids in work_batches
-        }
-        done_batches = 0
-        for future in as_completed(futures):
-            done_batches += 1
-            mid = futures[future]
-            try:
-                entities = future.result()
-                for raw in entities:
-                    norm = normalize_product(raw)
-                    if norm:
-                        products_by_code[norm["code"]] = norm
+                while True:
+                    time.sleep(0.45)
+                    payload = {
+                        "filters": [],
+                        "length": 60,
+                        "menuItemId": int(mid),
+                        "productSetIds": ps_ids,
+                        "rmtCookieAllowed": False,
+                        "sort": None,
+                        "start": start,
+                    }
+                    r_plp = request_with_backoff(session, "POST", plp_url, json=payload, headers=req_headers)
+                    if r_plp is None:
+                        break
+                    entities = (r_plp.json() or {}).get("entities") or []
+                    if not entities:
+                        break
+                    for raw in entities:
+                        norm = normalize_product(raw)
+                        if norm:
+                            products_by_code[norm["code"]] = norm
+                    start += len(entities)
             except Exception as e:
                 if len(errors) < 3:
                     errors.append(f"{mid}: {str(e)}")
 
-            pct = int(25 + (done_batches / max(total_batches, 1)) * 75)
-            yield json.dumps({
-                "type": "progress",
-                "step": f"Step 2/2: Shelf {done_batches}/{total_batches} • {len(products_by_code)} products scanned...",
-                "percent": pct,
-            }) + "\n"
+            job["step"] = f"Step 2/2: Shelf {b_idx}/{total_batches} • {len(products_by_code)} products..."
+            job["percent"] = int(25 + (b_idx / max(total_batches, 1)) * 75)
 
-    catalog_list = list(products_by_code.values())
-    if catalog_list:
-        CATALOG_CACHE[cache_key] = (time.time(), catalog_list)
+        catalog_list = list(products_by_code.values())
+        if catalog_list:
+            CATALOG_CACHE[cache_key] = (time.time(), catalog_list)
 
-    matches = filter_catalog(catalog_list, low, high, req.only_discounts)
-    yield json.dumps({
-        "type": "done",
-        "count": len(matches),
-        "total_scanned": len(catalog_list),
-        "from_cache": False,
-        "elapsed_seconds": round(time.time() - t0, 2),
-        "errors": errors,
-        "items": matches,
-    }) + "\n"
+        matches = filter_catalog(catalog_list, low, high, only_discounts)
+        job.update({
+            "status": "done",
+            "percent": 100,
+            "count": len(matches),
+            "total_scanned": len(catalog_list),
+            "from_cache": False,
+            "elapsed_seconds": round(time.time() - t0, 2),
+            "errors": errors,
+            "items": matches,
+        })
+    except Exception as e:
+        job.update({
+            "status": "done",
+            "percent": 100,
+            "count": 0,
+            "total_scanned": 0,
+            "from_cache": False,
+            "elapsed_seconds": round(time.time() - t0, 2),
+            "errors": [f"Esselunga unreachable right now ({type(e).__name__}: {e}). Wait a few minutes and retry."],
+            "items": [],
+        })
 
 
 @app.post("/api/search")
-def search_catalog(req: QueryRequest):
+def start_search(req: QueryRequest):
     cookie = " ".join((req.cookie or DEFAULT_COOKIE).split())
     if not cookie:
         raise HTTPException(status_code=400, detail="Missing Esselunga session cookie.")
-    return StreamingResponse(stream_search(req), media_type="application/x-ndjson")
+
+    low = round(min(req.min_price, req.max_price), 2)
+    high = round(max(req.min_price, req.max_price), 2)
+
+    job_id = uuid.uuid4().hex[:12]
+    JOBS[job_id] = {
+        "status": "running",
+        "step": "Starting scan...",
+        "percent": 1,
+    }
+
+    t = threading.Thread(
+        target=run_background_job,
+        args=(job_id, cookie, low, high, req.only_discounts, req.force_refresh),
+        daemon=True,
+    )
+    t.start()
+    return {"job_id": job_id}
+
+
+@app.get("/api/status/{job_id}")
+def get_status(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job expired or not found. Please search again.")
+    return job
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -373,11 +365,11 @@ def mobile_ui():
     <div class="row">
       <div>
         <label>Min Price (€)</label>
-        <input id="minPrice" type="number" step="0.01" min="0" value="1.00" />
+        <input id="minPrice" type="number" step="0.01" min="0" value="1.45" />
       </div>
       <div>
         <label>Max Price (€)</label>
-        <input id="maxPrice" type="number" step="0.01" min="0" value="1.10" />
+        <input id="maxPrice" type="number" step="0.01" min="0" value="1.45" />
       </div>
     </div>
 
@@ -398,6 +390,7 @@ def mobile_ui():
 
   <script>
     document.getElementById('cookie').value = localStorage.getItem('ess_cookie') || '';
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
 
     async function runQuery() {
       const btn = document.getElementById('btn');
@@ -411,12 +404,12 @@ def mobile_ui():
       btn.disabled = true;
       btn.textContent = 'Scanning...';
       resDiv.innerHTML = `<div class="card">
-        <div id="progText" style="font-size:14px;font-weight:600">Connecting to Esselunga...</div>
-        <div class="prog-wrap"><div id="progBar" class="prog-bar"></div></div>
+        <div id="progText" style="font-size:14px;font-weight:600">Starting scan...</div>
+        <div class="prog-wrap"><div id="progBar" class="prog-bar" style="width:2%"></div></div>
       </div>`;
 
       try {
-        const res = await fetch('/api/search', {
+        const startRes = await fetch('/api/search', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -427,40 +420,30 @@ def mobile_ui():
             cookie: cookie
           })
         });
+        const startData = await startRes.json();
+        if (!startRes.ok) throw new Error(startData.detail || 'Failed to start search');
 
-        if (!res.ok) {
-          const err = await res.json();
-          throw new Error(err.detail || 'Request failed');
-        }
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
+        const jobId = startData.job_id;
         let finalData = null;
 
         while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\\n');
-          buffer = lines.pop();
+          await sleep(1200);
+          const pollRes = await fetch(`/api/status/${jobId}`);
+          const statusData = await pollRes.json();
+          if (!pollRes.ok) throw new Error(statusData.detail || 'Status check failed');
 
-          for (const line of lines) {
-            if (!line.trim()) continue;
-            const msg = JSON.parse(line);
-            if (msg.type === 'progress') {
-              const pText = document.getElementById('progText');
-              const pBar = document.getElementById('progBar');
-              if (pText) pText.textContent = msg.step;
-              if (pBar) pBar.style.width = msg.percent + '%';
-            } else if (msg.type === 'done') {
-              finalData = msg;
-            }
+          if (statusData.status === 'running') {
+            const pText = document.getElementById('progText');
+            const pBar = document.getElementById('progBar');
+            if (pText) pText.textContent = statusData.step;
+            if (pBar) pBar.style.width = statusData.percent + '%';
+          } else {
+            finalData = statusData;
+            break;
           }
         }
 
         document.getElementById('refresh').checked = false;
-        if (!finalData) throw new Error('Stream ended unexpectedly.');
 
         const errHtml = (finalData.errors && finalData.errors.length)
           ? `<div class="meta" style="color:#b00017">Errors: ${finalData.errors.join(' | ')}</div>` : '';
