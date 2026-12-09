@@ -121,7 +121,7 @@ def fetch_category(session: requests.Session, headers: dict, menu_id: str) -> li
         r_plp = request_with_backoff(session, "POST", plp_url, json=payload, headers=req_headers, timeout=20)
         if r_plp is None:
             break
-        entities = r_plp.json().get("entities", [])
+        entities = (r_plp.json() or {}).get("entities") or []
         all_entities.extend(entities)
 
         if len(entities) < page_size:
@@ -180,10 +180,16 @@ def search_catalog(req: QueryRequest):
                         for v in (item.get("values") or [])
                         if v.get("text")
                     ]
+
+                    brand = (item.get("brand") or "").strip()
+                    name = (item.get("description") or "").strip()
+                    if brand and name.lower().startswith(brand.lower()):
+                        brand = ""  # Avoid "Mulino Bianco Mulino Bianco..."
+                    
                     matches[code] = {
                         "code": code,
-                        "brand": item.get("brand") or "",
-                        "name": item.get("description") or "",
+                        "brand": brand,
+                        "name": name,
                         "unit_price": (item.get("label") or "").strip(),
                         "price": float(active_price),
                         "original_price": float(base_price) if base_price else None,
