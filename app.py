@@ -25,7 +25,7 @@ CATEGORY_MENU_IDS = [
     "600000001047248", "300000001002050", "300000001002033", "300000001021465",
     "300000001006876", "600000001047565", "600000001047586", "300000001019692",
     "600000001047712", "300000001002399", "300000001002075", "300000001002062",
-    "300000001002081", "300000001002206", "600000001034067", "600000001034208",
+    "300000001002081", "300000001002206", "300000001034067", "300000001034208",
     "300000001002264", "300000001002278", "300000001024351", "300000001021339",
     "300000001002633", "300000001033315", "600000001049662", "300000001033930",
     "600000001033931", "300000001002681", "600000001050328", "300000001003458",
@@ -48,8 +48,16 @@ def make_headers(cookie: str) -> dict:
     }
 
 def find_product_set_ids(node) -> list[int]:
+    """Extracts productSetId values from menuItemProductSets[].pk.productSetId."""
     ids = []
     if isinstance(node, dict):
+        if isinstance(node.get("menuItemProductSets"), list):
+            for entry in node["menuItemProductSets"]:
+                if isinstance(entry, dict):
+                    pk = entry.get("pk") or {}
+                    ps_id = pk.get("productSetId") or entry.get("productSetId")
+                    if isinstance(ps_id, int):
+                        ids.append(ps_id)
         if isinstance(node.get("productSetIds"), list):
             ids.extend(node["productSetIds"])
         for v in node.values():
@@ -59,10 +67,12 @@ def find_product_set_ids(node) -> list[int]:
             ids.extend(find_product_set_ids(item))
     return list(dict.fromkeys(ids))
 
-def request_with_backoff(session: requests.Session, method: str, url: str, **kwargs) -> requests.Response:
-    """Retries up to 3 times if Esselunga responds with HTTP 429."""
+def request_with_backoff(session: requests.Session, method: str, url: str, **kwargs) -> Optional[requests.Response]:
+    """Retries on HTTP 429; returns None on 404 so non-menu pages are skipped cleanly."""
     for attempt in range(3):
         resp = session.request(method, url, **kwargs)
+        if resp.status_code == 404:
+            return None
         if resp.status_code != 429:
             resp.raise_for_status()
             return resp
@@ -83,6 +93,9 @@ def fetch_category(session: requests.Session, headers: dict, menu_id: str) -> li
         time.sleep(0.35)
         menu_url = f"https://spesaonline.esselunga.it/commerce/resources/menu/{menu_id}"
         r_menu = request_with_backoff(session, "GET", menu_url, headers=req_headers, timeout=15)
+        if r_menu is None:
+            MENU_PRODUCTSET_CACHE[menu_id] = []
+            return []
         product_set_ids = find_product_set_ids(r_menu.json())
         MENU_PRODUCTSET_CACHE[menu_id] = product_set_ids
 
@@ -106,6 +119,8 @@ def fetch_category(session: requests.Session, headers: dict, menu_id: str) -> li
             "start": start,
         }
         r_plp = request_with_backoff(session, "POST", plp_url, json=payload, headers=req_headers, timeout=20)
+        if r_plp is None:
+            break
         entities = r_plp.json().get("entities", [])
         all_entities.extend(entities)
 
@@ -128,7 +143,6 @@ def search_catalog(req: QueryRequest):
     total_scanned = 0
     errors = []
 
-    # Gentle concurrency (2 workers) to avoid HTTP 429 rate limits
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = {
             pool.submit(fetch_category, session, headers, mid): mid
@@ -232,7 +246,7 @@ def mobile_ui():
       localStorage.setItem('ess_cookie', cookie);
 
       btn.disabled = true;
-      btn.textContent = 'Scanning catalog (~15-20s)...';
+      btn.textContent = 'Scanning catalog (~15-25s)...';
       resDiv.innerHTML = '';
 
       try {
