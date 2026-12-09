@@ -1,4 +1,5 @@
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 import requests
@@ -9,6 +10,9 @@ from pydantic import BaseModel
 app = FastAPI()
 
 DEFAULT_COOKIE = os.environ.get("ESSELUNGA_COOKIE", "")
+
+# In-memory cache so we only fetch /menu/{id} once per container session
+MENU_PRODUCTSET_CACHE: dict[str, list[int]] = {}
 
 CATEGORY_MENU_IDS = [
     "600000001051036", "600000001051037", "600000001051042", "600000001051062",
@@ -21,7 +25,7 @@ CATEGORY_MENU_IDS = [
     "600000001047248", "300000001002050", "300000001002033", "300000001021465",
     "300000001006876", "600000001047565", "600000001047586", "300000001019692",
     "600000001047712", "300000001002399", "300000001002075", "300000001002062",
-    "300000001002081", "300000001002206", "300000001034067", "300000001034208",
+    "300000001002081", "300000001002206", "600000001034067", "600000001034208",
     "300000001002264", "300000001002278", "300000001024351", "300000001021339",
     "300000001002633", "300000001033315", "600000001049662", "300000001033930",
     "600000001033931", "300000001002681", "600000001050328", "300000001003458",
@@ -44,7 +48,6 @@ def make_headers(cookie: str) -> dict:
     }
 
 def find_product_set_ids(node) -> list[int]:
-    """Recursively collects all productSetIds from the menu endpoint JSON."""
     ids = []
     if isinstance(node, dict):
         if isinstance(node.get("productSetIds"), list):
@@ -56,16 +59,33 @@ def find_product_set_ids(node) -> list[int]:
             ids.extend(find_product_set_ids(item))
     return list(dict.fromkeys(ids))
 
+def request_with_backoff(session: requests.Session, method: str, url: str, **kwargs) -> requests.Response:
+    """Retries up to 3 times if Esselunga responds with HTTP 429."""
+    for attempt in range(3):
+        resp = session.request(method, url, **kwargs)
+        if resp.status_code != 429:
+            resp.raise_for_status()
+            return resp
+        retry_after = int(resp.headers.get("Retry-After", 3 * (attempt + 1)))
+        time.sleep(min(retry_after, 10))
+    resp.raise_for_status()
+    return resp
+
 def fetch_category(session: requests.Session, headers: dict, menu_id: str) -> list[dict]:
     req_headers = {
         **headers,
         "Referer": f"https://spesaonline.esselunga.it/commerce/nav/supermercato/store/menu/{menu_id}",
     }
-    menu_url = f"https://spesaonline.esselunga.it/commerce/resources/menu/{menu_id}"
-    r_menu = session.get(menu_url, headers=req_headers, timeout=15)
-    r_menu.raise_for_status()
 
-    product_set_ids = find_product_set_ids(r_menu.json())
+    if menu_id in MENU_PRODUCTSET_CACHE:
+        product_set_ids = MENU_PRODUCTSET_CACHE[menu_id]
+    else:
+        time.sleep(0.35)
+        menu_url = f"https://spesaonline.esselunga.it/commerce/resources/menu/{menu_id}"
+        r_menu = request_with_backoff(session, "GET", menu_url, headers=req_headers, timeout=15)
+        product_set_ids = find_product_set_ids(r_menu.json())
+        MENU_PRODUCTSET_CACHE[menu_id] = product_set_ids
+
     if not product_set_ids:
         return []
 
@@ -75,6 +95,7 @@ def fetch_category(session: requests.Session, headers: dict, menu_id: str) -> li
     page_size = 200
 
     while True:
+        time.sleep(0.35)
         payload = {
             "filters": [],
             "length": page_size,
@@ -84,8 +105,7 @@ def fetch_category(session: requests.Session, headers: dict, menu_id: str) -> li
             "sort": None,
             "start": start,
         }
-        r_plp = session.post(plp_url, json=payload, headers=req_headers, timeout=20)
-        r_plp.raise_for_status()
+        r_plp = request_with_backoff(session, "POST", plp_url, json=payload, headers=req_headers, timeout=20)
         entities = r_plp.json().get("entities", [])
         all_entities.extend(entities)
 
@@ -108,7 +128,8 @@ def search_catalog(req: QueryRequest):
     total_scanned = 0
     errors = []
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    # Gentle concurrency (2 workers) to avoid HTTP 429 rate limits
+    with ThreadPoolExecutor(max_workers=2) as pool:
         futures = {
             pool.submit(fetch_category, session, headers, mid): mid
             for mid in CATEGORY_MENU_IDS
@@ -211,7 +232,7 @@ def mobile_ui():
       localStorage.setItem('ess_cookie', cookie);
 
       btn.disabled = true;
-      btn.textContent = 'Querying Esselunga...';
+      btn.textContent = 'Scanning catalog (~15-20s)...';
       resDiv.innerHTML = '';
 
       try {
